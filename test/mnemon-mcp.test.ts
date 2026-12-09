@@ -201,8 +201,11 @@ describe("mnemon-mcp stdio integration", () => {
         },
       }),
     );
-    const prefResults = semanticRecall.results as Array<{ id: string; category: string; content: string }>;
+    const prefResults = semanticRecall.results as Array<{ id: string; category: string; content: string; score?: number }>;
     assert.ok(prefResults.length >= 1);
+    assert.equal(semanticRecall.hint, "核对记忆适用的项目与具体字段，无关项直接忽略");
+    assert.ok(prefResults.every((r) => !("confidence" in r)));
+    assert.ok(prefResults.every((r) => Number.isFinite(r.score)));
     assert.ok(prefResults.every((r) => r.category === "preference"));
     assert.ok(prefResults.some((r) => r.content.includes("pnpm")));
 

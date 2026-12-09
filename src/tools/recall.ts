@@ -21,7 +21,6 @@ export interface NormalizedRecallItem {
   truncated?: boolean;
   category?: string;
   importance?: number;
-  confidence?: string;
   score?: number;
   matched_via?: string;
   superseded?: boolean;
@@ -56,9 +55,6 @@ function normalizeRecallEntry(raw: unknown, maxChars: number): NormalizedRecallI
 
   const importance = typeof core.importance === "number" ? core.importance : undefined;
   if (importance !== undefined) item.importance = importance;
-
-  const confidence = typeof raw.confidence === "string" ? raw.confidence : undefined;
-  if (confidence) item.confidence = confidence;
 
   const score =
     typeof raw.score === "number" && Number.isFinite(raw.score)
@@ -183,10 +179,12 @@ export function registerRecallTool(server: McpServer, runner: MnemonRunner): voi
         }
         items = items.slice(0, limit);
 
-        const hint =
-          isRecord(rawPayload) && typeof rawPayload.hint === "string" && rawPayload.hint.trim()
-            ? rawPayload.hint.trim()
-            : undefined;
+        let hint: string | undefined;
+        if (items.length > 0) {
+          hint = "核对记忆适用的项目与具体字段，无关项直接忽略";
+        } else if (isRecord(rawPayload) && typeof rawPayload.hint === "string") {
+          hint = rawPayload.hint.trim();
+        }
 
         return jsonToolResult({
           count: items.length,
