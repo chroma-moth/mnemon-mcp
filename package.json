@@ -1,0 +1,30 @@
+{
+  "name": "mnemon-mcp",
+  "version": "0.1.0",
+  "description": "Lightweight MCP server wrapping native Mnemon CLI (recall, remember, inspect, forget)",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "mnemon-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm run build && node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
+  }
+}
