@@ -7,6 +7,8 @@ Lightweight stdio MCP server over the native [`mnemon`](https://github.com/mnemo
 - `inspect` — Full memory content, metadata, and optional 1–2 hop graph neighborhood (`related`)
 - `forget` — Soft-delete superseded or incorrect memories
 
+
+
 ## Build & Test
 
 ```powershell
@@ -14,6 +16,8 @@ pnpm install
 pnpm run build
 pnpm test
 ```
+
+
 
 ## Environment Variables
 
