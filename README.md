@@ -25,6 +25,6 @@ pnpm test
 |---|---|---|
 | `MNEMON_DATA_DIR` | `~/.mnemon` | Base Mnemon data directory |
 | `MNEMON_STORE` | (active / `default`) | Target named memory store |
-| `MNEMON_EMBED_ENDPOINT` | `http://127.0.0.1:11434` | Ollama or OpenAI-compatible `/v1` endpoint |
+| `MNEMON_EMBED_ENDPOINT` | `OLLAMA_HOST` or `http://127.0.0.1:11434` | Ollama or OpenAI-compatible `/v1` endpoint |
 | `MNEMON_EMBED_MODEL` | (`mnemon` default / `bge-m3` recommended) | Embedding model name |
 | `MNEMON_CLI_PATH` | (auto-resolved native binary) | Optional explicit path to `mnemon` / `mnemon.exe` |

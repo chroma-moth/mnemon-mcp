@@ -36,8 +36,7 @@ describe("mnemon-mcp stdio integration", () => {
         ...(process.env as Record<string, string>),
         MNEMON_DATA_DIR: tempDataDir,
         MNEMON_STORE: "default",
-        MNEMON_EMBED_ENDPOINT: "http://127.0.0.1:11434",
-        MNEMON_EMBED_MODEL: "bge-m3",
+        MNEMON_EMBED_MODEL: process.env.MNEMON_EMBED_MODEL || "bge-m3",
       },
       stderr: "pipe",
     });

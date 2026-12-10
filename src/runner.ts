@@ -51,6 +51,13 @@ function getEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
   return key ? env[key] : undefined;
 }
 
+function resolveOllamaEndpoint(raw: string | undefined): string | undefined {
+  const val = raw?.trim();
+  if (!val) return undefined;
+  if (val.startsWith(":")) return `http://127.0.0.1${val}`;
+  return /^https?:\/\//i.test(val) ? val : `http://${val}`;
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -136,6 +143,7 @@ export class MnemonRunner {
     const endpoint =
       this.config.embedEndpoint?.trim() ||
       getEnv(base, "MNEMON_EMBED_ENDPOINT")?.trim() ||
+      resolveOllamaEndpoint(getEnv(base, "OLLAMA_HOST")) ||
       DEFAULT_EMBED_ENDPOINT;
     const model =
       this.config.embedModel?.trim() || getEnv(base, "MNEMON_EMBED_MODEL")?.trim();
