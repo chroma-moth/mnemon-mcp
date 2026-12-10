@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,7 +10,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { resolveMnemonBinary } from "../dist/binary.js";
-import { SERVER_INSTRUCTIONS } from "../dist/instructions.js";
+import { READONLY_SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS } from "../dist/instructions.js";
+import { MnemonRunner } from "../dist/runner.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -22,26 +24,64 @@ function parseToolJson(result: Awaited<ReturnType<Client["callTool"]>>): Record<
   return JSON.parse(blocks[0].text) as Record<string, unknown>;
 }
 
+describe("read-only configuration", () => {
+  it("parses environment values and respects config and variable precedence", () => {
+    const mode = (env: NodeJS.ProcessEnv, readOnly?: boolean) => new MnemonRunner({ env, readOnly }).isReadOnly();
+    assert.equal(mode({}), false);
+    for (const value of ["1", " TRUE ", "yes", "On"]) {
+      assert.equal(mode({ MNEMON_READ_ONLY: value }), true);
+    }
+    for (const value of ["0", " False ", "NO", "off", "  "]) {
+      assert.equal(mode({ MNEMON_READONLY: value, MNEMON_READ_ONLY: "yes" }), false);
+    }
+    assert.equal(mode({ MNEMON_READONLY: "yes" }, false), false);
+    assert.equal(mode({ MNEMON_READONLY: "invalid" }, true), true);
+    for (const name of ["MNEMON_READONLY", "MNEMON_READ_ONLY"]) {
+      assert.throws(() => mode({ [name]: "invalid" }), new RegExp(name));
+    }
+  });
+
+  it("rejects unknown flags and invalid CLI values at startup", () => {
+    for (const arg of ["--read-onlyy", "--readonly=yes", "--read-only="]) {
+      const { status, stderr } = spawnSync(process.execPath, [distEntry, arg], { encoding: "utf8" });
+      assert.equal(status, 1);
+      assert.ok(stderr.includes(arg), stderr);
+    }
+  });
+
+  it("rejects non-allowlisted subcommands before resolving the binary", async () => {
+    const runner = new MnemonRunner({ readOnly: true, cliPath: "missing-mnemon" });
+    for (const command of ["remember", "forget", "store"]) {
+      await assert.rejects(runner.runJson(command), { name: "MnemonError", code: "validation" });
+    }
+  });
+});
+
 describe("mnemon-mcp stdio integration", () => {
   let tempDataDir = "";
   let client: Client;
-  let transport: StdioClientTransport;
 
-  before(async () => {
-    tempDataDir = mkdtempSync(path.join(tmpdir(), "mnemon-mcp-test-"));
-    transport = new StdioClientTransport({
+  async function connectClient(args: string[] = [], readOnlyEnv = ""): Promise<Client> {
+    const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [distEntry],
+      args: [distEntry, ...args],
       env: {
         ...(process.env as Record<string, string>),
         MNEMON_DATA_DIR: tempDataDir,
         MNEMON_STORE: "default",
+        MNEMON_READONLY: readOnlyEnv,
         MNEMON_EMBED_MODEL: process.env.MNEMON_EMBED_MODEL || "bge-m3",
       },
       stderr: "pipe",
     });
-    client = new Client({ name: "mnemon-mcp-test-client", version: "0.1.0" });
-    await client.connect(transport);
+    const connected = new Client({ name: "mnemon-mcp-test-client", version: "0.1.0" });
+    await connected.connect(transport);
+    return connected;
+  }
+
+  before(async () => {
+    tempDataDir = mkdtempSync(path.join(tmpdir(), "mnemon-mcp-test-"));
+    client = await connectClient();
   });
 
   after(async () => {
@@ -66,6 +106,47 @@ describe("mnemon-mcp stdio integration", () => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     assert.deepEqual(names, ["forget", "inspect", "recall", "remember"]);
+  });
+
+  it("lets an explicit --readonly=0 override the read-only environment", async (t) => {
+    const writer = await connectClient(["--readonly=0"], "1");
+    t.after(() => writer.close());
+    assert.equal(writer.getInstructions(), SERVER_INSTRUCTIONS);
+    assert.ok((await writer.listTools()).tools.some((tool) => tool.name === "remember"));
+  });
+
+  it("allows only reads from the shared store via MNEMON_READONLY or --read-only", async (t) => {
+    const content = "Existing memory for readonlyfixture";
+    const { id } = parseToolJson(await client.callTool({ name: "remember", arguments: { content } }));
+    const blocked = "This memory must not be written by a read-only client";
+
+    for (const { args, env, mode } of [
+      { args: [], env: " on ", mode: "basic" },
+      { args: ["--read-only"], env: "0", mode: "keyword" },
+    ]) {
+      const reader = await connectClient(args, env);
+      t.after(() => reader.close());
+      assert.equal(reader.getInstructions(), READONLY_SERVER_INSTRUCTIONS);
+      const { tools } = await reader.listTools();
+      assert.deepEqual(tools.map((tool) => tool.name).sort(), ["inspect", "recall"]);
+
+      for (const request of [
+        { name: "remember", arguments: { content: blocked } },
+        { name: "forget", arguments: { id } },
+      ]) {
+        const result = await reader.callTool(request);
+        assert.equal(result.isError, true);
+        assert.match(JSON.stringify(result.content), new RegExp(`Tool ${request.name} not found`));
+      }
+
+      const recalled = parseToolJson(await reader.callTool({ name: "recall", arguments: { query: "readonlyfixture", mode } }));
+      assert.ok((recalled.results as Array<{ id: string }>).some((entry) => entry.id === id));
+      const inspected = parseToolJson(await reader.callTool({ name: "inspect", arguments: { id, include_related: true } }));
+      assert.equal((inspected.insight as { content: string }).content, content);
+    }
+
+    const check = parseToolJson(await client.callTool({ name: "recall", arguments: { query: blocked, mode: "basic" } }));
+    assert.equal(check.count, 0);
   });
 
   it("handles leading-hyphen content, Chinese entities, bge-m3 embedding, and exact dedup", async () => {

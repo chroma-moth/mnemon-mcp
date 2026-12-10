@@ -26,7 +26,11 @@ export function registerInspectTool(server: McpServer, runner: MnemonRunner): vo
           .string()
           .trim()
           .min(1)
-          .describe("Exact memory ID returned by recall or remember."),
+          .describe(
+            runner.isReadOnly()
+              ? "Exact memory ID returned by recall."
+              : "Exact memory ID returned by recall or remember.",
+          ),
         include_related: z
           .boolean()
           .optional()

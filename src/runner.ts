@@ -11,9 +11,11 @@ const DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const DEFAULT_EMBED_ENDPOINT = "http://127.0.0.1:11434";
 const SQLITE_BUSY_PATTERN = /SQLITE_BUSY|database is locked|database table is locked/i;
 const BUSY_BACKOFF_MS = [40, 100, 250, 500] as const;
+const READ_ONLY_SUBCOMMANDS = new Set(["recall", "search", "show", "related"]);
 
 export interface RunnerConfig {
   cliPath?: string;
+  readOnly?: boolean;
   dataDir?: string;
   store?: string;
   embedEndpoint?: string;
@@ -51,6 +53,18 @@ function getEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
   return key ? env[key] : undefined;
 }
 
+function readOnlyFromEnv(env: NodeJS.ProcessEnv): boolean {
+  for (const name of ["MNEMON_READONLY", "MNEMON_READ_ONLY"]) {
+    const raw = getEnv(env, name);
+    if (raw === undefined) continue;
+    const value = raw.trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(value)) return true;
+    if (["", "0", "false", "no", "off"].includes(value)) return false;
+    throw new Error(`Invalid ${name} value ${JSON.stringify(raw)}; expected 1/0, true/false, yes/no, or on/off.`);
+  }
+  return false;
+}
+
 function resolveOllamaEndpoint(raw: string | undefined): string | undefined {
   const val = raw?.trim();
   if (!val) return undefined;
@@ -78,10 +92,16 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 export class MnemonRunner {
   private readonly config: RunnerConfig;
+  private readonly readOnly: boolean;
   private readonly storeQueues = new Map<string, Promise<void>>();
 
   constructor(config: RunnerConfig = {}) {
     this.config = config;
+    this.readOnly = config.readOnly ?? readOnlyFromEnv(this.baseEnv());
+  }
+
+  isReadOnly(): boolean {
+    return this.readOnly;
   }
 
   private baseEnv(): NodeJS.ProcessEnv {
@@ -270,6 +290,9 @@ export class MnemonRunner {
     positionalArgs: readonly string[] = [],
     options: RunCallOptions = {},
   ): Promise<T> {
+    if (this.isReadOnly() && !READ_ONLY_SUBCOMMANDS.has(subcommand)) {
+      throw new MnemonError(`mnemon ${subcommand} is not allowed in read-only mode`, "validation");
+    }
     const dataDir = this.effectiveDataDir();
     const store = this.configuredStore(options.store);
     const argv = [
