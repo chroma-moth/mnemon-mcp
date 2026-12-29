@@ -8,6 +8,7 @@ import {
   intentSchema,
   isRecord,
   jsonToolResult,
+  sourceSchema,
   truncateCodePoints,
 } from "../utils.js";
 
@@ -22,6 +23,7 @@ export interface NormalizedRecallItem {
   category?: string;
   importance?: number;
   score?: number;
+  relevance?: number;
   matched_via?: string;
   superseded?: boolean;
 }
@@ -61,6 +63,12 @@ function normalizeRecallEntry(raw: unknown, maxChars: number): NormalizedRecallI
       ? Math.round(raw.score * 1000) / 1000
       : undefined;
   if (score !== undefined) item.score = score;
+
+  const relevance =
+    typeof raw.relevance === "number" && Number.isFinite(raw.relevance)
+      ? Math.round(raw.relevance * 1000) / 1000
+      : undefined;
+  if (relevance !== undefined) item.relevance = relevance;
 
   const matchedVia =
     typeof raw.matched_via === "string"
@@ -111,11 +119,30 @@ export function registerRecallTool(server: McpServer, runner: MnemonRunner): voi
         category: categorySchema
           .optional()
           .describe("Filter results to one category."),
+        source: sourceSchema
+          .optional()
+          .describe(
+            "Filter results by provenance: 'user', 'agent', or 'external' ('smart' and 'basic' modes).",
+          ),
         brief: z
           .boolean()
           .optional()
           .describe(
             "Cap each content excerpt at 240 chars for broad discovery (default false, caps at 600 chars).",
+          ),
+        judge: z
+          .boolean()
+          .optional()
+          .describe(
+            "Filter and score results with the decision-model judge in 'smart' mode (defaults to true when MNEMON_JUDGE_MODEL is configured).",
+          ),
+        judge_min: z
+          .number()
+          .min(0)
+          .max(1)
+          .optional()
+          .describe(
+            "Minimum judge relevance (0-1) required to keep a result when judge is active (default 0.5).",
           ),
       },
       annotations: {
@@ -131,10 +158,20 @@ export function registerRecallTool(server: McpServer, runner: MnemonRunner): voi
         const limit = input.limit ?? DEFAULT_RECALL_LIMIT;
         const maxChars = input.brief ? BRIEF_MAX_CHARS : DEFAULT_MAX_CHARS;
 
-        // Upstream mnemon v0.2.15 ignores --cat in smart recall and has no --cat on search.
-        // Fetch a wider candidate window when filtering by category in smart/keyword mode.
+        if (mode === "keyword" && input.source !== undefined) {
+          throw new Error(
+            "source filter is only supported in 'smart' and 'basic' modes (not 'keyword' mode).",
+          );
+        }
+        if (mode !== "smart" && (input.judge === true || input.judge_min !== undefined)) {
+          throw new Error("judge filtering is only supported in 'smart' mode.");
+        }
+
+        // Mnemon v0.2.16+ natively applies --cat and --source in smart and basic recall.
+        // Only 'keyword' mode (mnemon search) lacks --cat and needs a wider candidate window
+        // without over-fetching (which would otherwise inflate access_count on unused smart hits).
         const fetchLimit =
-          input.category && mode !== "basic"
+          mode === "keyword" && input.category
             ? Math.min(50, Math.max(20, limit * 4))
             : limit;
 
@@ -148,12 +185,26 @@ export function registerRecallTool(server: McpServer, runner: MnemonRunner): voi
           if (input.category) {
             flags.push("--cat", input.category);
           }
+          if (input.source) {
+            flags.push("--source", input.source);
+          }
         } else {
           if (input.intent) {
             flags.push("--intent", input.intent);
           }
           if (input.category) {
             flags.push("--cat", input.category);
+          }
+          if (input.source) {
+            flags.push("--source", input.source);
+          }
+          const useJudge =
+            input.judge ?? (input.judge_min !== undefined ? true : runner.hasJudgeModel());
+          if (useJudge) {
+            flags.push("--judge");
+            if (input.judge_min !== undefined) {
+              flags.push("--judge-min", String(input.judge_min));
+            }
           }
         }
 

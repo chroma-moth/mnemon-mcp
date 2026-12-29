@@ -5,21 +5,28 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { expandHomePath, invalidateBinaryCache, resolveMnemonBinary } from "./binary.js";
+import { ENTITY_MODES, type EntityMode } from "./utils.js";
 
 const DEFAULT_TIMEOUT_MS = 25_000;
+const MODEL_ASSISTED_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const DEFAULT_EMBED_ENDPOINT = "http://127.0.0.1:11434";
 const SQLITE_BUSY_PATTERN = /SQLITE_BUSY|database is locked|database table is locked/i;
 const BUSY_BACKOFF_MS = [40, 100, 250, 500] as const;
-const READ_ONLY_SUBCOMMANDS = new Set(["recall", "search", "show", "related"]);
+const READ_ONLY_SUBCOMMANDS = new Set(["recall", "search", "show", "related", "status", "triage"]);
 
 export interface RunnerConfig {
   cliPath?: string;
   readOnly?: boolean;
   dataDir?: string;
   store?: string;
+  entityMode?: EntityMode;
   embedEndpoint?: string;
   embedModel?: string;
+  judgeModel?: string;
+  judgeEndpoint?: string;
+  extractModel?: string;
+  extractEndpoint?: string;
   timeoutMs?: number;
   maxOutputBytes?: number;
   env?: NodeJS.ProcessEnv;
@@ -65,6 +72,19 @@ function readOnlyFromEnv(env: NodeJS.ProcessEnv): boolean {
   return false;
 }
 
+function entityModeFromEnv(env: NodeJS.ProcessEnv): EntityMode | undefined {
+  const raw = getEnv(env, "MNEMON_ENTITY_MODE");
+  if (raw === undefined) return undefined;
+  const value = raw.trim().toLowerCase();
+  if (!value) return undefined;
+  if ((ENTITY_MODES as readonly string[]).includes(value)) {
+    return value as EntityMode;
+  }
+  throw new Error(
+    `Invalid MNEMON_ENTITY_MODE value ${JSON.stringify(raw)}; expected merge, provided, or auto.`,
+  );
+}
+
 function resolveOllamaEndpoint(raw: string | undefined): string | undefined {
   const val = raw?.trim();
   if (!val) return undefined;
@@ -93,15 +113,33 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export class MnemonRunner {
   private readonly config: RunnerConfig;
   private readonly readOnly: boolean;
+  private readonly entityMode: EntityMode | undefined;
   private readonly storeQueues = new Map<string, Promise<void>>();
 
   constructor(config: RunnerConfig = {}) {
     this.config = config;
     this.readOnly = config.readOnly ?? readOnlyFromEnv(this.baseEnv());
+    this.entityMode = config.entityMode ?? entityModeFromEnv(this.baseEnv());
   }
 
   isReadOnly(): boolean {
     return this.readOnly;
+  }
+
+  configuredEntityMode(): EntityMode | undefined {
+    return this.entityMode;
+  }
+
+  hasJudgeModel(): boolean {
+    return Boolean(
+      this.config.judgeModel?.trim() || getEnv(this.baseEnv(), "MNEMON_JUDGE_MODEL")?.trim(),
+    );
+  }
+
+  hasExtractModel(): boolean {
+    return Boolean(
+      this.config.extractModel?.trim() || getEnv(this.baseEnv(), "MNEMON_EXTRACT_MODEL")?.trim(),
+    );
   }
 
   private baseEnv(): NodeJS.ProcessEnv {
@@ -160,10 +198,11 @@ export class MnemonRunner {
 
   private childEnvironment(): NodeJS.ProcessEnv {
     const base = { ...this.baseEnv() };
+    const ollamaEndpoint = resolveOllamaEndpoint(getEnv(base, "OLLAMA_HOST"));
     const endpoint =
       this.config.embedEndpoint?.trim() ||
       getEnv(base, "MNEMON_EMBED_ENDPOINT")?.trim() ||
-      resolveOllamaEndpoint(getEnv(base, "OLLAMA_HOST")) ||
+      ollamaEndpoint ||
       DEFAULT_EMBED_ENDPOINT;
     const model =
       this.config.embedModel?.trim() || getEnv(base, "MNEMON_EMBED_MODEL")?.trim();
@@ -172,6 +211,27 @@ export class MnemonRunner {
     if (model) {
       base.MNEMON_EMBED_MODEL = model;
     }
+
+    const judgeModel =
+      this.config.judgeModel?.trim() || getEnv(base, "MNEMON_JUDGE_MODEL")?.trim();
+    const judgeEndpoint =
+      this.config.judgeEndpoint?.trim() ||
+      getEnv(base, "MNEMON_JUDGE_ENDPOINT")?.trim() ||
+      (judgeModel ? ollamaEndpoint : undefined);
+    if (this.config.judgeModel?.trim()) {
+      base.MNEMON_JUDGE_MODEL = this.config.judgeModel.trim();
+    }
+    if (judgeEndpoint) {
+      base.MNEMON_JUDGE_ENDPOINT = judgeEndpoint;
+    }
+
+    if (this.config.extractModel?.trim()) {
+      base.MNEMON_EXTRACT_MODEL = this.config.extractModel.trim();
+    }
+    if (this.config.extractEndpoint?.trim()) {
+      base.MNEMON_EXTRACT_ENDPOINT = this.config.extractEndpoint.trim();
+    }
+
     if (!getEnv(base, "NO_PROXY")) {
       base.NO_PROXY = "127.0.0.1,localhost";
     }
@@ -304,9 +364,17 @@ export class MnemonRunner {
       ...(positionalArgs.length > 0 ? ["--", ...positionalArgs] : []),
     ];
 
+    const usesAuxiliaryModel =
+      (flags.includes("--judge") && this.hasJudgeModel()) ||
+      (subcommand === "remember" && this.hasExtractModel());
+    const callOptions: RunCallOptions =
+      options.timeoutMs === undefined && this.config.timeoutMs === undefined && usesAuxiliaryModel
+        ? { ...options, timeoutMs: MODEL_ASSISTED_TIMEOUT_MS }
+        : options;
+
     return this.withStoreLock(options.store, async () => {
       for (let attempt = 0; ; attempt++) {
-        const res = await this.spawnOnce(argv, options);
+        const res = await this.spawnOnce(argv, callOptions);
         if (res.exitCode === 0) {
           const warn = res.stderr.trim();
           if (warn) {

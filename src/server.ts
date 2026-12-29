@@ -16,7 +16,7 @@ export function createMnemonMcpServer(runnerConfig?: RunnerConfig): {
   const server = new McpServer(
     {
       name: "mnemon-mcp",
-      version: "0.1.0",
+      version: "0.2.0",
     },
     {
       instructions: readOnly ? READONLY_SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS,

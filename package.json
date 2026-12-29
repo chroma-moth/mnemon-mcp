@@ -1,6 +1,6 @@
 {
   "name": "mnemon-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lightweight MCP server wrapping native Mnemon CLI (recall, remember, inspect, forget)",
   "type": "module",
   "private": true,

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -51,9 +53,28 @@ describe("read-only configuration", () => {
 
   it("rejects non-allowlisted subcommands before resolving the binary", async () => {
     const runner = new MnemonRunner({ readOnly: true, cliPath: "missing-mnemon" });
-    for (const command of ["remember", "forget", "store"]) {
+    for (const command of ["remember", "forget", "link", "store"]) {
       await assert.rejects(runner.runJson(command), { name: "MnemonError", code: "validation" });
     }
+  });
+
+  it("validates MNEMON_ENTITY_MODE and detects auxiliary model configuration", () => {
+    assert.equal(new MnemonRunner({ env: {} }).configuredEntityMode(), undefined);
+    assert.equal(
+      new MnemonRunner({ env: { MNEMON_ENTITY_MODE: " PROVIDED " } }).configuredEntityMode(),
+      "provided",
+    );
+    assert.equal(
+      new MnemonRunner({ env: { MNEMON_ENTITY_MODE: "invalid" }, entityMode: "merge" }).configuredEntityMode(),
+      "merge",
+    );
+    assert.throws(
+      () => new MnemonRunner({ env: { MNEMON_ENTITY_MODE: "invalid" } }),
+      /MNEMON_ENTITY_MODE/,
+    );
+    assert.equal(new MnemonRunner({ env: {} }).hasJudgeModel(), false);
+    assert.equal(new MnemonRunner({ env: { MNEMON_JUDGE_MODEL: "clef-flash" } }).hasJudgeModel(), true);
+    assert.equal(new MnemonRunner({ env: { MNEMON_EXTRACT_MODEL: "clairic" } }).hasExtractModel(), true);
   });
 });
 
@@ -61,7 +82,11 @@ describe("mnemon-mcp stdio integration", () => {
   let tempDataDir = "";
   let client: Client;
 
-  async function connectClient(args: string[] = [], readOnlyEnv = ""): Promise<Client> {
+  async function connectClient(
+    args: string[] = [],
+    readOnlyEnv = "",
+    extraEnv: Record<string, string> = {},
+  ): Promise<Client> {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [distEntry, ...args],
@@ -71,10 +96,11 @@ describe("mnemon-mcp stdio integration", () => {
         MNEMON_STORE: "default",
         MNEMON_READONLY: readOnlyEnv,
         MNEMON_EMBED_MODEL: process.env.MNEMON_EMBED_MODEL || "bge-m3",
+        ...extraEnv,
       },
       stderr: "pipe",
     });
-    const connected = new Client({ name: "mnemon-mcp-test-client", version: "0.1.0" });
+    const connected = new Client({ name: "mnemon-mcp-test-client", version: "0.2.0" });
     await connected.connect(transport);
     return connected;
   }
@@ -317,5 +343,276 @@ describe("mnemon-mcp stdio integration", () => {
     const fullInsight = inspected.insight as { content: string; entities: string[] };
     assert.equal(fullInsight.content, longContent);
     assert.ok(Array.isArray(inspected.related));
+  });
+
+  it("prevents heuristic path/acronym entity pollution by default when entities are supplied, and supports supersedes edges", async () => {
+    const v1 = parseToolJson(
+      await client.callTool({
+        name: "remember",
+        arguments: {
+          content: "AlphaGateway v1 reads JSON API routes from D:\\ProgramFiles\\AlphaGateway\\routes.json on port 7070",
+          category: "fact",
+          source: "agent",
+          entities: ["AlphaGateway"],
+        },
+      }),
+    );
+    assert.deepEqual(v1.entities, ["AlphaGateway"]);
+
+    const v2 = parseToolJson(
+      await client.callTool({
+        name: "remember",
+        arguments: {
+          content: "AlphaGateway v2 moved API port to 7071 per user request",
+          category: "fact",
+          source: "user",
+          entities: ["AlphaGateway"],
+          supersedes: [v1.id as string, "missing-old-id-999"],
+        },
+      }),
+    );
+    assert.equal(v2.action, "added");
+    assert.deepEqual(v2.entities, ["AlphaGateway"]);
+    assert.deepEqual(v2.superseded_ids, [v1.id]);
+    const supErrors = v2.supersedes_errors as Array<{ id: string; error: string }>;
+    assert.equal(supErrors.length, 1);
+    assert.equal(supErrors[0]!.id, "missing-old-id-999");
+    assert.ok(!supErrors[0]!.error.includes("Usage:"), supErrors[0]!.error);
+
+    // Recall returns both with v1 flagged superseded and down-ranked behind v2
+    const recalledAll = parseToolJson(
+      await client.callTool({
+        name: "recall",
+        arguments: { query: "AlphaGateway port", limit: 5 },
+      }),
+    );
+    const results = recalledAll.results as Array<{ id: string; superseded?: boolean; score?: number }>;
+    const hitV2 = results.find((r) => r.id === v2.id);
+    const hitV1 = results.find((r) => r.id === v1.id);
+    assert.ok(hitV2 && hitV1);
+    assert.equal(hitV1.superseded, true);
+    assert.ok((hitV2.score ?? 0) > (hitV1.score ?? 0));
+
+    // Source filtering in smart and basic modes
+    const userOnlySmart = parseToolJson(
+      await client.callTool({
+        name: "recall",
+        arguments: { query: "AlphaGateway", source: "user", mode: "smart" },
+      }),
+    );
+    const smartIds = (userOnlySmart.results as Array<{ id: string }>).map((r) => r.id);
+    assert.ok(smartIds.includes(v2.id as string));
+    assert.ok(!smartIds.includes(v1.id as string));
+
+    const agentOnlyBasic = parseToolJson(
+      await client.callTool({
+        name: "recall",
+        arguments: { query: "AlphaGateway", source: "agent", mode: "basic" },
+      }),
+    );
+    const basicIds = (agentOnlyBasic.results as Array<{ id: string }>).map((r) => r.id);
+    assert.ok(basicIds.includes(v1.id as string));
+    assert.ok(!basicIds.includes(v2.id as string));
+
+    // Keyword mode rejects unsupported source filter explicitly
+    const keywordSourceErr = await client.callTool({
+      name: "recall",
+      arguments: { query: "AlphaGateway", source: "user", mode: "keyword" },
+    });
+    assert.equal(keywordSourceErr.isError, true);
+
+    // Inspect supersedes edge directly
+    const inspectSupersedes = parseToolJson(
+      await client.callTool({
+        name: "inspect",
+        arguments: { id: v2.id as string, edge_type: "supersedes" },
+      }),
+    );
+    const rel = inspectSupersedes.related as Array<{ id: string; edge_type?: string }>;
+    assert.ok(rel.some((n) => n.id === v1.id && n.edge_type === "supersedes"));
+  });
+
+  it("does not over-fetch or inflate access_count on unreturned category-filtered smart recall hits", async () => {
+    const high = parseToolJson(
+      await client.callTool({
+        name: "remember",
+        arguments: {
+          content: "QuotaProbe primary rule: enforce strict token budget 4096",
+          category: "decision",
+          importance: 5,
+          entities: ["QuotaProbe"],
+        },
+      }),
+    );
+    const low = parseToolJson(
+      await client.callTool({
+        name: "remember",
+        arguments: {
+          content: "QuotaProbe secondary note: fallback token budget 2048",
+          category: "decision",
+          importance: 1,
+          entities: ["QuotaProbe"],
+        },
+      }),
+    );
+
+    const singleRecall = parseToolJson(
+      await client.callTool({
+        name: "recall",
+        arguments: {
+          query: "QuotaProbe primary rule 4096",
+          category: "decision",
+          limit: 1,
+        },
+      }),
+    );
+    const hits = singleRecall.results as Array<{ id: string }>;
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0]!.id, high.id);
+
+    const unreturned = parseToolJson(
+      await client.callTool({
+        name: "inspect",
+        arguments: { id: low.id as string },
+      }),
+    );
+    assert.equal((unreturned.insight as { access_count: number }).access_count, 0);
+  });
+
+  it("integrates with Mnemon 1.0.1 System One --judge (with OLLAMA_HOST fallback) for recall relevance and remember judgments", async (t) => {
+    let judgeRequests = 0;
+    const judgeServer = http.createServer((req, res) => {
+      if (req.method !== "POST" || req.url !== "/v1/systemone") {
+        res.writeHead(404).end();
+        return;
+      }
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        judgeRequests += 1;
+        const parsed = JSON.parse(body) as {
+          state?: { memories?: Record<string, string> };
+          questions?: Record<string, { type?: string }>;
+        };
+        const memories = parsed.state?.memories ?? {};
+        const questions = parsed.questions ?? {};
+        const answers: Record<string, unknown> = {};
+
+        for (const [qName, qSpec] of Object.entries(questions)) {
+          if (qSpec.type === "choice") {
+            answers[qName] = {
+              type: "choice",
+              choice: "supersedes",
+              confidence: 0.91,
+              probabilities: { supersedes: 0.91, related: 0.09 },
+            };
+          } else {
+            const memText = memories[qName] ?? "";
+            const score = memText.includes("NOISE_RECIPE") ? 0.18 : 0.92;
+            answers[qName] = { type: "noul", noul: score };
+          }
+        }
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ model: "mock-clef", answers }));
+      });
+    });
+
+    await new Promise<void>((resolve) => judgeServer.listen(0, "127.0.0.1", resolve));
+    t.after(() => judgeServer.close());
+    const port = (judgeServer.address() as AddressInfo).port;
+    const embedEndpoint =
+      process.env.MNEMON_EMBED_ENDPOINT ||
+      (process.env.OLLAMA_HOST
+        ? /^https?:\/\//i.test(process.env.OLLAMA_HOST)
+          ? process.env.OLLAMA_HOST
+          : `http://${process.env.OLLAMA_HOST}`
+        : "http://127.0.0.1:11434");
+
+    // Pass judge endpoint via OLLAMA_HOST (leaving MNEMON_JUDGE_ENDPOINT unset) to verify fallback
+    const judgedClient = await connectClient([], "", {
+      MNEMON_STORE: "judged",
+      MNEMON_EMBED_ENDPOINT: embedEndpoint,
+      OLLAMA_HOST: `127.0.0.1:${port}`,
+      MNEMON_JUDGE_ENDPOINT: "",
+      MNEMON_JUDGE_MODEL: "mock-clef",
+    });
+    t.after(() => judgedClient.close());
+
+    const baseMem = parseToolJson(
+      await judgedClient.callTool({
+        name: "remember",
+        arguments: {
+          content: "ZebraDeploy targets cluster west-1 for production releases",
+          category: "fact",
+          entities: ["ZebraDeploy"],
+        },
+      }),
+    );
+
+    await judgedClient.callTool({
+      name: "remember",
+      arguments: {
+        content: "ZebraDeploy NOISE_RECIPE cafeteria sourdough baking timer 45m",
+        category: "general",
+        entities: ["ZebraDeploy"],
+      },
+    });
+
+    const updatedMem = parseToolJson(
+      await judgedClient.callTool({
+        name: "remember",
+        arguments: {
+          content: "ZebraDeploy targets cluster east-2 for production releases",
+          category: "fact",
+          entities: ["ZebraDeploy"],
+        },
+      }),
+    );
+
+    const similar = updatedMem.similar_existing as Array<{
+      id: string;
+      judgment?: { relation: string; probability?: number };
+    }>;
+    const judgedCandidate = similar?.find((s) => s.id === baseMem.id);
+    assert.ok(judgedCandidate, `Expected ${String(baseMem.id)} in similar_existing`);
+    assert.deepEqual(judgedCandidate.judgment, {
+      relation: "supersedes",
+      probability: 0.91,
+    });
+
+    // Auto-judged recall drops the 0.18 NOISE_RECIPE item and attaches relevance: 0.92
+    const judgedRecall = parseToolJson(
+      await judgedClient.callTool({
+        name: "recall",
+        arguments: { query: "ZebraDeploy production cluster", limit: 5 },
+      }),
+    );
+    const judgedResults = judgedRecall.results as Array<{
+      id: string;
+      content: string;
+      relevance?: number;
+    }>;
+    assert.ok(judgedResults.length >= 2);
+    assert.ok(judgedResults.every((r) => !r.content.includes("NOISE_RECIPE")));
+    assert.ok(judgedResults.every((r) => r.relevance === 0.92));
+    assert.ok(judgeRequests >= 2);
+
+    // Explicit judge: false bypasses the judge even when MNEMON_JUDGE_MODEL is set
+    const unjudgedRecall = parseToolJson(
+      await judgedClient.callTool({
+        name: "recall",
+        arguments: { query: "ZebraDeploy NOISE_RECIPE", judge: false, limit: 5 },
+      }),
+    );
+    const unjudgedResults = unjudgedRecall.results as Array<{
+      content: string;
+      relevance?: number;
+    }>;
+    assert.ok(unjudgedResults.some((r) => r.content.includes("NOISE_RECIPE")));
+    assert.ok(unjudgedResults.every((r) => r.relevance === undefined));
   });
 });

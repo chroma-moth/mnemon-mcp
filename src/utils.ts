@@ -20,10 +20,23 @@ export type RecallIntent = (typeof RECALL_INTENTS)[number];
 export const EDGE_TYPES = ["causal", "entity", "semantic", "supersedes", "temporal"] as const;
 export type EdgeType = (typeof EDGE_TYPES)[number];
 
+export const ENTITY_MODES = ["merge", "provided", "auto"] as const;
+export type EntityMode = (typeof ENTITY_MODES)[number];
+
+export const JUDGE_RELATIONS = [
+  "duplicate",
+  "supersedes",
+  "contradicts",
+  "related",
+  "unrelated",
+] as const;
+export type JudgeRelation = (typeof JUDGE_RELATIONS)[number];
+
 export const categorySchema = z.enum(MEMORY_CATEGORIES);
 export const sourceSchema = z.enum(MEMORY_SOURCES);
 export const intentSchema = z.enum(RECALL_INTENTS);
 export const edgeTypeSchema = z.enum(EDGE_TYPES);
+export const entityModeSchema = z.enum(ENTITY_MODES);
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
